@@ -1,0 +1,122 @@
+name: OGXMobile CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ogxmobile-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable-tests:
+    name: Portable CMake tests (${{ matrix.compiler.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler:
+          - name: GCC
+            cc: gcc
+            cxx: g++
+          - name: Clang
+            cc: clang
+            cxx: clang++
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y cmake ninja-build build-essential clang
+
+      - name: Configure Stage 2D and Stage 3A–3H host tests
+        env:
+          CC: ${{ matrix.compiler.cc }}
+          CXX: ${{ matrix.compiler.cxx }}
+        run: >-
+          cmake -S app/src/main/cpp -B build-stage3h
+          -G Ninja
+          -DOGX_BUILD_HOST_TESTS=ON
+          -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build host test targets
+        run: cmake --build build-stage3h --parallel 2
+
+      - name: Run all CTest suites
+        run: ctest --test-dir build-stage3h --output-on-failure --no-tests=error
+
+  sanitizer-tests:
+    name: AddressSanitizer and UndefinedBehaviorSanitizer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y cmake ninja-build build-essential
+
+      - name: Configure sanitizer test build
+        run: >-
+          cmake -S app/src/main/cpp -B build-stage3h-sanitize
+          -G Ninja
+          -DOGX_BUILD_HOST_TESTS=ON
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build sanitizer test targets
+        run: cmake --build build-stage3h-sanitize --parallel 2
+
+      - name: Run sanitizer test suites
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-stage3h-sanitize --output-on-failure --no-tests=error
+
+  android-debug-apk:
+    name: Android ARM64 debug APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK and required packages
+        uses: android-actions/setup-android@v4
+        with:
+          packages: |
+            platform-tools
+            platforms;android-37
+            build-tools;36.0.0
+            ndk;30.0.16248370
+            cmake;3.22.1
+
+      - name: Build debug APK
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --stacktrace assembleDebug
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: OGXMobile-debug-arm64-v8a
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
